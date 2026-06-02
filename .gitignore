@@ -1,0 +1,11 @@
+# Privacy Guardrails - NEVER COMMIT THESE
+photos/
+crops/
+thumbs/
+*.db
+.env
+
+# Python Environment
+env/
+.venv/
+__pycache__/
