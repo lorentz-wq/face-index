@@ -3,6 +3,7 @@
 **/photos/
 **/crops/
 **/thumbs/
+**/data/
 *.db
 .env
 
