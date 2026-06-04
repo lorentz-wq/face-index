@@ -1,9 +1,24 @@
 # Privacy Guardrails - NEVER COMMIT THESE
-photos/
-crops/
-thumbs/
+# Match these dirs at any depth, not just repo root
+**/photos/
+**/crops/
+**/thumbs/
 *.db
 .env
+
+# Block ALL images anywhere, in case a photo is dropped outside the known dirs
+*.jpg
+*.jpeg
+*.png
+*.gif
+*.bmp
+*.tiff
+*.tif
+*.webp
+*.heic
+*.heif
+# Whitelist specific safe images here if ever needed, e.g.:
+# !docs/architecture.png
 
 # Python Environment
 env/
