@@ -23,6 +23,7 @@ Run the tests with:
 
 import argparse
 import hashlib
+import logging
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -30,6 +31,9 @@ from pathlib import Path
 from PIL import ExifTags, Image
 
 import db
+from logging_setup import add_log_level_argument, configure_logging
+
+logger = logging.getLogger(__name__)
 
 # --- Folders -----------------------------------------------------------------
 # Path(__file__) gives us the path to THIS script file itself, wherever it lives.
@@ -232,8 +236,12 @@ def make_thumbnail(src: Path, dest: Path) -> Path:
 # Step 5 — Ingest one photo (combines all the steps above)
 # =============================================================================
 
-def ingest_one(conn, path: Path) -> str:
+def ingest_one(conn, path: Path, thumbs_dir: Path = THUMBS_DIR) -> str:
     """Ingest a single photo; return RESULT_ADDED or RESULT_SKIPPED.
+
+    thumbs_dir is where the thumbnail is written (default: thumbs/). Passing it
+    in, rather than reading the module constant inside, lets tests and other
+    callers redirect output without monkeypatching.
 
     This is the coordinator function: it calls each helper above in order and
     decides whether to do any work at all. If the photo is already in the
@@ -260,7 +268,7 @@ def ingest_one(conn, path: Path) -> str:
     # This means two photos with the same content always map to the same
     # thumbnail file (no duplicates), and the name is safe for any filesystem
     # (no spaces, special chars, etc.).
-    thumb_path = THUMBS_DIR / f"{file_hash}{THUMB_SUFFIX}"
+    thumb_path = thumbs_dir / f"{file_hash}{THUMB_SUFFIX}"
     make_thumbnail(path, thumb_path)
 
     # str(path) and str(thumb_path) convert Path objects to plain strings
@@ -282,22 +290,34 @@ def ingest_one(conn, path: Path) -> str:
 # Step 6 — Loop over a whole folder
 # =============================================================================
 
-def ingest_folder(conn, folder: Path = PHOTOS_DIR):
-    """Ingest every image under `folder`; return (added, skipped) counts.
+def ingest_folder(conn, folder: Path = PHOTOS_DIR, thumbs_dir: Path = THUMBS_DIR):
+    """Ingest every image under `folder`; return (added, skipped, failed) counts.
 
     This is just a loop that calls ingest_one() for each file and tallies
     the results. The real work happens in ingest_one() and its helpers.
+
+    One unreadable file (corrupt, truncated, wrong format despite its extension)
+    must not abort the whole run, so each file is wrapped in try/except. A failed
+    file is reported and counted, and the loop moves on to the next one.
     """
     added = 0
     skipped = 0
+    failed = 0
     for path in iter_image_files(folder):
-        if ingest_one(conn, path) == RESULT_ADDED:
+        try:
+            result = ingest_one(conn, path, thumbs_dir)
+        except Exception as exc:   # deliberately broad: any per-file problem, keep going
+            failed += 1
+            logger.error("could not ingest %s (%s: %s)", path.name, type(exc).__name__, exc)
+            logger.debug("traceback for %s", path.name, exc_info=True)   # only shown at DEBUG
+            continue
+        if result == RESULT_ADDED:
             added += 1
-            print(f"  added: {path.name}")
+            logger.info("added: %s", path.name)
         else:
             skipped += 1
-            print(f"  skip (exists): {path.name}")
-    return added, skipped
+            logger.info("skip (exists): %s", path.name)
+    return added, skipped, failed
 
 
 # =============================================================================
@@ -318,6 +338,7 @@ def parse_args(argv=None) -> argparse.Namespace:
         default=PHOTOS_DIR,
         help="folder of images to scan (default: photos/)",
     )
+    add_log_level_argument(ap)
     return ap.parse_args(argv)
 
 
@@ -328,17 +349,21 @@ def main(argv=None) -> int:
     sys.exit() at the bottom passes this value to the shell.
     """
     args = parse_args(argv)
+    configure_logging(args.log_level)
 
     conn = db.connect()
     db.init_db(conn)   # creates the tables if they don't exist yet
 
-    print(f"Ingesting photos from {args.photos_dir}")
-    added, skipped = ingest_folder(conn, args.photos_dir)
+    logger.info("Ingesting photos from %s", args.photos_dir)
+    added, skipped, failed = ingest_folder(conn, args.photos_dir)
     total = db.count_photos(conn)
-    print(f"\nDone. {added} added, {skipped} skipped. photos table now holds {total} rows.")
+    logger.info(
+        "Done. %d added, %d skipped, %d failed. photos table now holds %d rows.",
+        added, skipped, failed, total,
+    )
 
     conn.close()
-    return 0   # 0 = success; non-zero would mean something went wrong
+    return 1 if failed else 0   # 0 = success; 1 = at least one file could not be ingested
 
 
 if __name__ == "__main__":
