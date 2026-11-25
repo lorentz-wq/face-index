@@ -5,7 +5,7 @@ Run from the project root with:
 
 Each test builds real (tiny) images in tmp_path with Pillow and writes to a
 throwaway database, so the real photos/, thumbs/, and data/faces.db are never
-touched. Thumbnails are redirected into tmp_path by monkeypatching THUMBS_DIR.
+touched. Thumbnails are redirected into tmp_path via the thumbs_dir argument.
 """
 
 import sys
@@ -107,13 +107,13 @@ def test_make_thumbnail_shrinks_longest_side_and_keeps_ratio(tmp_path):
 
 # --- ingest_one (skip-if-already-ingested) -----------------------------------
 
-def test_ingest_one_adds_then_skips_same_file(tmp_path, monkeypatch, conn):
+def test_ingest_one_adds_then_skips_same_file(tmp_path, conn):
     # Send thumbnails into tmp_path instead of the real thumbs/ folder.
-    monkeypatch.setattr(ingest, "THUMBS_DIR", tmp_path / "thumbs")
+    thumbs = tmp_path / "thumbs"
     img = _make_image(tmp_path / "p.jpg", size=(100, 100))
 
-    first = ingest.ingest_one(conn, img)
-    second = ingest.ingest_one(conn, img)   # same content -> should be skipped
+    first = ingest.ingest_one(conn, img, thumbs)
+    second = ingest.ingest_one(conn, img, thumbs)   # same content -> should be skipped
 
     assert first == ingest.RESULT_ADDED
     assert second == ingest.RESULT_SKIPPED
@@ -127,18 +127,48 @@ def test_ingest_one_adds_then_skips_same_file(tmp_path, monkeypatch, conn):
 
 # --- ingest_folder ------------------------------------------------------------
 
-def test_ingest_folder_counts_and_rerun_skips_everything(tmp_path, monkeypatch, conn):
-    monkeypatch.setattr(ingest, "THUMBS_DIR", tmp_path / "thumbs")
+def test_ingest_folder_counts_and_rerun_skips_everything(tmp_path, conn):
+    thumbs = tmp_path / "thumbs"
     photos = tmp_path / "photos"
     photos.mkdir()
     _make_image(photos / "one.jpg", color=(10, 20, 30))
     _make_image(photos / "two.jpg", color=(200, 100, 50))
     (photos / "ignore.txt").write_text("not an image")
 
-    added, skipped = ingest.ingest_folder(conn, photos)
-    assert (added, skipped) == (2, 0)
+    added, skipped, failed = ingest.ingest_folder(conn, photos, thumbs)
+    assert (added, skipped, failed) == (2, 0, 0)
 
     # Running again should add nothing and skip both.
-    added2, skipped2 = ingest.ingest_folder(conn, photos)
-    assert (added2, skipped2) == (0, 2)
+    added2, skipped2, failed2 = ingest.ingest_folder(conn, photos, thumbs)
+    assert (added2, skipped2, failed2) == (0, 2, 0)
     assert db.count_photos(conn) == 2
+
+
+def test_ingest_folder_continues_past_a_corrupt_file(tmp_path, conn):
+    thumbs = tmp_path / "thumbs"
+    photos = tmp_path / "photos"
+    photos.mkdir()
+    _make_image(photos / "a_good.jpg", color=(10, 20, 30))
+    (photos / "b_corrupt.jpg").write_bytes(b"this is not really a jpeg")
+    _make_image(photos / "c_good.jpg", color=(200, 100, 50))   # sorts AFTER the bad one
+
+    added, skipped, failed = ingest.ingest_folder(conn, photos, thumbs)
+
+    assert (added, skipped, failed) == (2, 0, 1)
+    assert db.count_photos(conn) == 2   # the file after the corrupt one was still ingested
+
+
+def test_ingest_folder_logs_failure_as_error_and_success_as_info(tmp_path, conn, caplog):
+    import logging
+    photos = tmp_path / "photos"
+    photos.mkdir()
+    _make_image(photos / "good.jpg")
+    (photos / "bad.jpg").write_bytes(b"not a jpeg")
+
+    with caplog.at_level(logging.INFO, logger="ingest"):
+        ingest.ingest_folder(conn, photos, tmp_path / "thumbs")
+
+    by_level = {(r.levelname, r.getMessage()) for r in caplog.records}
+    assert ("INFO", "added: good.jpg") in by_level
+    errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+    assert len(errors) == 1 and "bad.jpg" in errors[0]

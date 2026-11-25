@@ -106,13 +106,13 @@ def test_bbox_to_str_converts_two_corners_to_xywh():
     """[x1, y1, x2, y2] → "x,y,w,h" where w = x2-x1 and h = y2-y1."""
     # bbox: top-left at (10, 20), bottom-right at (50, 80)
     # expected: x=10, y=20, width=40, height=60
-    result = detect_embed.bbox_to_str([10.0, 20.0, 50.0, 80.0])
+    result = detect_embed._bbox_to_str([10.0, 20.0, 50.0, 80.0])
     assert result == "10,20,40,60"
 
 
 def test_bbox_to_str_truncates_floats_to_int():
     """Float coordinates are truncated (not rounded) to int pixel positions."""
-    result = detect_embed.bbox_to_str([10.9, 20.1, 50.7, 80.3])
+    result = detect_embed._bbox_to_str([10.9, 20.1, 50.7, 80.3])
     assert result == "10,20,40,60"   # 10.9→10, 20.1→20, 50.7-10.9=39.8→39... wait
     # Actually int(50.7) - int(10.9) = 50 - 10 = 40, and int(80.3) - int(20.1) = 80 - 20 = 60
     assert result == "10,20,40,60"

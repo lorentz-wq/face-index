@@ -126,7 +126,7 @@ def insert_photo(conn: sqlite3.Connection, *, path: str, filename: str,
     processed_at is intentionally left NULL: a photo only counts as "processed"
     once detect_embed.py has pulled its faces out, which happens later.
     """
-    cur = conn.execute(
+    cursor = conn.execute(
         """
         INSERT INTO photos (path, filename, width, height, taken_at, thumb_path, file_hash)
         VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -134,7 +134,7 @@ def insert_photo(conn: sqlite3.Connection, *, path: str, filename: str,
         (path, filename, width, height, taken_at, thumb_path, file_hash),
     )
     conn.commit()
-    return cur.lastrowid
+    return cursor.lastrowid
 
 
 def get_photo_by_hash(conn: sqlite3.Connection, file_hash: str):
@@ -143,8 +143,8 @@ def get_photo_by_hash(conn: sqlite3.Connection, file_hash: str):
     ingest.py uses this to skip files it has already seen (the "don't redo work"
     requirement from Checkpoint 2).
     """
-    cur = conn.execute("SELECT * FROM photos WHERE file_hash = ?", (file_hash,))
-    return cur.fetchone()
+    cursor = conn.execute("SELECT * FROM photos WHERE file_hash = ?", (file_hash,))
+    return cursor.fetchone()
 
 
 def get_unprocessed_photos(conn: sqlite3.Connection):
@@ -152,8 +152,8 @@ def get_unprocessed_photos(conn: sqlite3.Connection):
 
     "Unprocessed" = processed_at IS NULL. detect_embed.py loops over these.
     """
-    cur = conn.execute("SELECT * FROM photos WHERE processed_at IS NULL")
-    return cur.fetchall()
+    cursor = conn.execute("SELECT * FROM photos WHERE processed_at IS NULL")
+    return cursor.fetchall()
 
 
 def mark_photo_processed(conn: sqlite3.Connection, photo_id: int, when: str) -> None:
@@ -175,7 +175,7 @@ def insert_face(conn: sqlite3.Connection, *, photo_id: int, bbox: str,
     person_id is left NULL (no person assigned until Phase 2 clustering). is_valid
     and locked fall back to their schema defaults (1 and 0).
     """
-    cur = conn.execute(
+    cursor = conn.execute(
         """
         INSERT INTO faces (photo_id, bbox, embedding, crop_path, det_score)
         VALUES (?, ?, ?, ?, ?)
@@ -183,7 +183,7 @@ def insert_face(conn: sqlite3.Connection, *, photo_id: int, bbox: str,
         (photo_id, bbox, embedding, crop_path, det_score),
     )
     conn.commit()
-    return cur.lastrowid
+    return cursor.lastrowid
 
 
 # --- persons table helpers (Phase 2: clustering) -----------------------------
@@ -196,9 +196,9 @@ def insert_person(conn: sqlite3.Connection, *, created_at: str) -> int:
     in (Phase 4). cover_face_id is also NULL here; cluster.py sets it right
     after assigning faces, once it knows which face has the best det_score.
     """
-    cur = conn.execute("INSERT INTO persons (created_at) VALUES (?)", (created_at,))
+    cursor = conn.execute("INSERT INTO persons (created_at) VALUES (?)", (created_at,))
     conn.commit()
-    return cur.lastrowid
+    return cursor.lastrowid
 
 
 def set_person_cover(conn: sqlite3.Connection, person_id: int, face_id: int) -> None:
@@ -217,13 +217,13 @@ def get_clusterable_faces(conn: sqlite3.Connection):
       locked   = 0           -- skip human-confirmed faces; corrections win
       embedding IS NOT NULL  -- can't cluster a face with no fingerprint
     """
-    cur = conn.execute(
+    cursor = conn.execute(
         """
         SELECT id, embedding, det_score FROM faces
         WHERE is_valid = 1 AND locked = 0 AND embedding IS NOT NULL
         """
     )
-    return cur.fetchall()
+    return cursor.fetchall()
 
 
 def clear_unlocked_assignments(conn: sqlite3.Connection) -> None:
@@ -277,7 +277,7 @@ def get_person_face_files(conn: sqlite3.Connection):
     cluster — with the LFW sample set, filenames contain the person's real
     name, so this is how we eyeball clustering quality for Checkpoint 3.
     """
-    cur = conn.execute(
+    cursor = conn.execute(
         """
         SELECT f.person_id, p.filename, f.det_score
         FROM faces f JOIN photos p ON f.photo_id = p.id
@@ -285,7 +285,7 @@ def get_person_face_files(conn: sqlite3.Connection):
         ORDER BY f.person_id, p.filename
         """
     )
-    return cur.fetchall()
+    return cursor.fetchall()
 
 
 # --- counts (handy for the Checkpoint 2 demo) --------------------------------

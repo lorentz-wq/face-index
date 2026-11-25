@@ -37,13 +37,19 @@ Run the tests with:
     .venv/bin/python -m pytest tests/test_detect_embed.py -v
 """
 
+import argparse
+import logging
 import sys
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
 import cv2   # OpenCV — image loading and saving as NumPy arrays
 
 import db
+from logging_setup import add_log_level_argument, configure_logging
+
+logger = logging.getLogger(__name__)
 
 # --- Folders -----------------------------------------------------------------
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -92,7 +98,7 @@ def _load_model():
 # Helper: bounding box format conversion
 # =============================================================================
 
-def bbox_to_str(bbox) -> str:
+def _bbox_to_str(bbox) -> str:
     """Convert InsightFace's [x1, y1, x2, y2] bbox to the stored "x,y,w,h" string.
 
     A bounding box describes the rectangle around a detected face. There are two
@@ -141,13 +147,74 @@ def save_face_crop(img_bgr, bbox, dest: Path) -> Path:
     # Rows = y direction, columns = x direction.
     crop = img_bgr[y1:y2, x1:x2]
 
+    # An empty crop (box entirely outside the image, or zero width/height after
+    # clamping) can't be written: cv2.imwrite would return False without raising.
+    if crop.size == 0:
+        raise ValueError(
+            f"Cannot save face crop to {dest}: bounding box {list(bbox)} has no "
+            f"pixels inside the {img_w}x{img_h} image after clamping."
+        )
+
     dest.parent.mkdir(parents=True, exist_ok=True)
     cv2.imwrite(str(dest), crop)   # cv2 needs a plain string, not a Path object
     return dest
 
 
 # =============================================================================
-# Per-photo processing (the core logic)
+# Detection (no database access below this point)
+# =============================================================================
+
+@dataclass
+class DetectedFace:
+    """One face found in an image, converted to the form the faces table stores.
+
+    Carrying these four fields as a single object is what lets _detect_faces()
+    hand its results to process_photo() without either function needing to know
+    the other's internals — _detect_faces() never touches `conn`, and
+    process_photo() never touches `model` or pixels.
+    """
+    bbox: str
+    embedding: bytes
+    crop_path: str
+    det_score: float
+
+
+def _detect_faces(img_bgr, model, crops_dir: Path, file_hash: str) -> list[DetectedFace]:
+    """Find every face in img_bgr, save its crop, and return the results.
+
+    This is the detection half of what used to be process_photo(): it knows
+    about the model and pixels but nothing about the database. The faces that
+    model.get() returns each have:
+      .bbox       — [x1, y1, x2, y2] bounding box (floats)
+      .embedding  — NumPy array of 512 floats (the face's numeric fingerprint)
+      .det_score  — confidence that this is really a face (0.0 to 1.0)
+    """
+    # `faces` is a list of face objects — one per face found in the image.
+    # An empty list means no faces were detected (a landscape photo, for example).
+    faces = model.get(img_bgr)
+
+    detected = []
+    for i, face in enumerate(faces):
+        # We name each crop file "{hash}_{index}.jpg" where index is 0, 1, 2…
+        # Using the content hash (not the filename) means:
+        #   - Two different filenames for the same photo → same crop name (no duplicates).
+        #   - The name contains no spaces or special characters (safe on any OS).
+        crop_dest = crops_dir / f"{file_hash}_{i}.jpg"
+        save_face_crop(img_bgr, face.bbox, crop_dest)
+
+        # embedding_to_bytes() serialises the 512 floats to raw bytes so SQLite
+        # can store them as a BLOB. embedding_from_bytes() reverses this in Phase 2.
+        detected.append(DetectedFace(
+            bbox=_bbox_to_str(face.bbox),
+            embedding=db.embedding_to_bytes(face.embedding),
+            crop_path=str(crop_dest),
+            det_score=float(face.det_score),
+        ))
+    return detected
+
+
+# =============================================================================
+# Per-photo processing (reads the image, detects, then writes to the database)
 # =============================================================================
 
 def process_photo(conn, row, model, crops_dir: Path) -> int:
@@ -161,11 +228,6 @@ def process_photo(conn, row, model, crops_dir: Path) -> int:
     a fake model (see tests/test_detect_embed.py). Tests should never have to
     download 200 MB of model weights just to check that we store a bbox correctly.
     This design pattern is called "dependency injection."
-
-    The faces that model.get() returns each have:
-      .bbox       — [x1, y1, x2, y2] bounding box (floats)
-      .embedding  — NumPy array of 512 floats (the face's numeric fingerprint)
-      .det_score  — confidence that this is really a face (0.0 to 1.0)
     """
     path = Path(row["path"])
     img = cv2.imread(str(path))   # returns a NumPy array, or None if the file can't be read
@@ -174,38 +236,25 @@ def process_photo(conn, row, model, crops_dir: Path) -> int:
         # The file was recorded by ingest but is now missing or unreadable.
         # We still stamp processed_at so we don't retry on every future run —
         # a missing file won't fix itself, and we want to keep moving.
-        print(f"  warning: could not read {path.name}, skipping")
+        logger.warning("could not read %s, skipping", path.name)
         db.mark_photo_processed(conn, row["id"], _now())
         return 0
 
-    # Run the face detector + embedder in one call.
-    # `faces` is a list of face objects — one per face found in the image.
-    # An empty list means no faces were detected (a landscape photo, for example).
-    faces = model.get(img)
+    detected_faces = _detect_faces(img, model, crops_dir, row["file_hash"])
 
-    for i, face in enumerate(faces):
-        # We name each crop file "{hash}_{index}.jpg" where index is 0, 1, 2…
-        # Using the content hash (not the filename) means:
-        #   - Two different filenames for the same photo → same crop name (no duplicates).
-        #   - The name contains no spaces or special characters (safe on any OS).
-        crop_dest = crops_dir / f"{row['file_hash']}_{i}.jpg"
-        save_face_crop(img, face.bbox, crop_dest)
-
-        # Store the face in the database.
-        # embedding_to_bytes() serialises the 512 floats to raw bytes so SQLite
-        # can store them as a BLOB. embedding_from_bytes() reverses this in Phase 2.
+    for face in detected_faces:
         db.insert_face(
             conn,
             photo_id=row["id"],
-            bbox=bbox_to_str(face.bbox),
-            embedding=db.embedding_to_bytes(face.embedding),
-            crop_path=str(crop_dest),
-            det_score=float(face.det_score),
+            bbox=face.bbox,
+            embedding=face.embedding,
+            crop_path=face.crop_path,
+            det_score=face.det_score,
         )
 
     # Mark this photo as done so re-runs skip it.
     db.mark_photo_processed(conn, row["id"], _now())
-    return len(faces)
+    return len(detected_faces)
 
 
 def _now() -> str:
@@ -240,7 +289,7 @@ def run_pipeline(conn, crops_dir: Path = CROPS_DIR) -> tuple[int, int]:
     faces_found = 0
     for row in rows:
         n = process_photo(conn, row, model, crops_dir)
-        print(f"  {row['filename']}: {n} face(s)")
+        logger.info("%s: %d face(s)", row["filename"], n)
         photos_done += 1
         faces_found += n
 
@@ -251,16 +300,26 @@ def run_pipeline(conn, crops_dir: Path = CROPS_DIR) -> tuple[int, int]:
 # Entry point
 # =============================================================================
 
+def parse_args(argv=None) -> argparse.Namespace:
+    """Parse command-line flags (only --log-level for now)."""
+    ap = argparse.ArgumentParser(description="Detect faces and store embeddings")
+    add_log_level_argument(ap)
+    return ap.parse_args(argv)
+
+
 def main(argv=None) -> int:
-    """Connect to the database, run detection, print a summary."""
+    """Connect to the database, run detection, log a summary."""
+    args = parse_args(argv)
+    configure_logging(args.log_level)
+
     conn = db.connect()
     db.init_db(conn)   # safe to call even if tables already exist
 
     photos_done, faces_found = run_pipeline(conn)
     total = db.count_faces(conn)
-    print(
-        f"\nDone. {photos_done} photos processed, {faces_found} faces found. "
-        f"faces table now holds {total} rows."
+    logger.info(
+        "Done. %d photos processed, %d faces found. faces table now holds %d rows.",
+        photos_done, faces_found, total,
     )
 
     conn.close()
