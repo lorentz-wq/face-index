@@ -183,3 +183,83 @@ def test_locked_face_survives_recluster_untouched(conn):
         "SELECT id FROM persons WHERE id = ?", (manual_person,)
     ).fetchone()
     assert still_there is not None                 # person not garbage-collected
+
+
+# --- human edits survive a re-cluster ----------------------------------------
+
+def _person_of(conn, face_id):
+    return conn.execute(
+        "SELECT person_id FROM faces WHERE id = ?", (face_id,)
+    ).fetchone()["person_id"]
+
+
+def _add_pair(conn, axis):
+    return [_add_face(conn, axis_embedding(axis, wobble=w)) for w in (0.0, 0.05)]
+
+
+def test_name_survives_recluster_with_new_photos(conn):
+    first = _add_pair(conn, 0)
+    _cluster_db(conn)
+    person = _person_of(conn, first[0])
+    conn.execute("UPDATE persons SET name = 'Grandma' WHERE id = ?", (person,))
+    conn.commit()
+
+    new = _add_pair(conn, 0)
+    _cluster_db(conn)
+
+    assert {_person_of(conn, f) for f in first + new} == {person}
+    assert conn.execute("SELECT name FROM persons").fetchone()["name"] == "Grandma"
+
+
+def test_merge_survives_recluster(conn):
+    a, b = _add_pair(conn, 0), _add_pair(conn, 1)
+    _cluster_db(conn)
+    keep, drop = _person_of(conn, a[0]), _person_of(conn, b[0])
+    db.assign_faces_to_person(conn, b, keep)
+    conn.execute("DELETE FROM persons WHERE id = ?", (drop,))
+    conn.commit()
+
+    _cluster_db(conn)
+
+    assert {_person_of(conn, f) for f in a + b} == {keep}
+    assert db.count_persons(conn) == 1
+
+
+def test_locking_a_face_does_not_split_its_person(conn):
+    faces = [_add_face(conn, axis_embedding(0, wobble=w)) for w in (0.0, 0.05, 0.02)]
+    _cluster_db(conn)
+    person = _person_of(conn, faces[0])
+    conn.execute("UPDATE faces SET locked = 1 WHERE id = ?", (faces[1],))
+    conn.commit()
+
+    new = _add_face(conn, axis_embedding(0, wobble=0.03))
+    _cluster_db(conn)
+
+    assert {_person_of(conn, f) for f in faces + [new]} == {person}
+    assert db.count_persons(conn) == 1
+
+
+def test_failure_midway_changes_nothing(conn, monkeypatch):
+    _add_pair(conn, 0)
+    _add_pair(conn, 1)
+    real_insert = db.insert_person
+    calls = []
+
+    def fail_on_second(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 2:
+            raise RuntimeError("boom")
+        return real_insert(*args, **kwargs)
+
+    monkeypatch.setattr(db, "insert_person", fail_on_second)
+    with pytest.raises(RuntimeError):
+        _cluster_db(conn)
+
+    assert db.count_persons(conn) == 0
+    assert conn.execute(
+        "SELECT COUNT(*) FROM faces WHERE person_id IS NOT NULL"
+    ).fetchone()[0] == 0
+
+
+def test_clustering_an_empty_database_is_a_no_op(conn):
+    assert _cluster_db(conn) == 0

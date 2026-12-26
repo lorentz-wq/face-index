@@ -140,8 +140,12 @@ Key field semantics that the rest of the design leans on:
    - too tight → one person split across many groups (false split).
    Tune against a small hand-labeled set of known people; document the chosen value
    and its trade-off here in Phase 2.
-4. **Re-clustering must respect `locked` faces.** Human corrections win — locked
-   faces keep their `person_id` no matter what the clusterer would do.
+4. **Re-clustering must respect human edits.** A face that already has a person
+   keeps it, so names, merges and corrections survive. Assigned faces (locked ones
+   included) still go into DBSCAN as anchors: a new face joins the person of the
+   most similar assigned face in its cluster. The whole run is one transaction.
+   The trade-off: a new `eps` doesn't regroup existing faces. Use `--reset` for
+   that, which discards merges and any names not backed by a locked face.
 
 Clustering accuracy is *expected* to be imperfect — that's exactly why the edit
 tools below exist. We tune, we don't chase perfection.

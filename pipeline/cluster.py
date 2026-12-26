@@ -43,6 +43,7 @@ Usage:
     python pipeline/cluster.py                # cluster with defaults
     python pipeline/cluster.py --eps 0.45     # experiment with the threshold
     python pipeline/cluster.py --dry-run      # preview only, no DB writes
+    python pipeline/cluster.py --reset --eps 0.45   # regroup from scratch
 
 Run the tests with:
     .venv/bin/python -m pytest tests/test_cluster.py -v
@@ -134,6 +135,8 @@ def run_dbscan(matrix: np.ndarray, eps: float, min_samples: int) -> np.ndarray:
     tells DBSCAN to measure distance by angle, matching how the embeddings
     were designed to be compared.
     """
+    if len(matrix) == 0:   # DBSCAN rejects empty input
+        return np.empty(0, dtype=int)
     clustering = DBSCAN(eps=eps, min_samples=min_samples, metric="cosine")
     return clustering.fit_predict(matrix)
 
@@ -158,32 +161,60 @@ def group_faces_by_label(face_ids, labels):
 # Step 4 — Write persons back to the database
 # =============================================================================
 
-def apply_clusters(conn, clusters, face_scores) -> int:
-    """Create one person per cluster and assign its faces. Returns #persons.
+def apply_clusters(conn, clusters, face_scores, reset: bool = False) -> int:
+    """Place unassigned faces into persons. Returns the number of NEW persons.
 
     face_scores maps face_id -> det_score; the face with the highest score in
-    each cluster becomes the person's cover face (the sharpest detection makes
-    the best-looking thumbnail in the People grid).
+    a new cluster becomes that person's cover face.
 
-    The write order matters and mirrors the "re-clustering" rules:
-      1. Un-assign all unlocked faces (previous automatic clustering is void).
-      2. Delete persons nobody points at anymore (locked faces keep theirs).
-      3. Create fresh persons and assign the new clusters.
+    The re-clustering rules:
+      1. A face that already has a person never moves. That keeps names, merges
+         and hand corrections.
+      2. An unassigned face in a cluster with assigned faces joins the person of
+         the most similar one.
+      3. A cluster with no assigned faces becomes a new person.
+
+    reset=True first throws away every unlocked assignment (for retuning eps).
+
+    Everything happens in one transaction: if anything fails, nothing changes.
     """
-    db.clear_unlocked_assignments(conn)
-    db.delete_orphan_persons(conn)
-
     now = datetime.now(timezone.utc).isoformat()
-    for label in sorted(clusters):          # sorted -> deterministic person order
-        face_ids = clusters[label]
-        person_id = db.insert_person(conn, created_at=now)
-        db.assign_faces_to_person(conn, face_ids, person_id)
+    new_persons = 0
 
-        # max(..., key=...) picks the face id whose det_score is largest.
-        cover = max(face_ids, key=lambda fid: face_scores[fid])
-        db.set_person_cover(conn, person_id, cover)
+    with conn:   # commits on success, rolls back on any exception
+        if reset:
+            db.clear_unlocked_assignments(conn)
+            db.delete_orphan_persons(conn)
 
-    return len(clusters)
+        rows = {row["id"]: row for row in db.get_clusterable_faces(conn)}
+
+        for label in sorted(clusters):      # sorted -> deterministic person order
+            face_ids = clusters[label]
+            assigned = [f for f in face_ids if rows[f]["person_id"] is not None]
+            unassigned = [f for f in face_ids if rows[f]["person_id"] is None]
+
+            if not assigned:
+                person_id = db.insert_person(conn, created_at=now)
+                db.assign_faces_to_person(conn, unassigned, person_id)
+                cover = max(unassigned, key=lambda fid: face_scores[fid])
+                db.set_person_cover(conn, person_id, cover)
+                new_persons += 1
+                continue
+
+            for face_id in unassigned:
+                nearest = max(assigned, key=lambda other: _similarity(rows[face_id], rows[other]))
+                db.assign_faces_to_person(conn, [face_id], rows[nearest]["person_id"])
+
+    return new_persons
+
+
+def _similarity(row_a, row_b) -> float:
+    """Cosine similarity of two face rows (higher = more alike)."""
+    a, b = normalize_embeddings(np.vstack([
+        db.embedding_from_bytes(row_a["embedding"]),
+        db.embedding_from_bytes(row_b["embedding"]),
+    ]))
+    return float(a @ b)
 
 
 # =============================================================================
@@ -223,6 +254,9 @@ def parse_args(argv=None) -> argparse.Namespace:
                     help=f"min neighbors to form a cluster (default: {DEFAULT_MIN_SAMPLES})")
     ap.add_argument("--dry-run", action="store_true",
                     help="show what would happen without writing to the database")
+    ap.add_argument("--reset", action="store_true",
+                    help="regroup all unlocked faces from scratch (loses merges, and names "
+                         "of persons with no locked face)")
     return ap.parse_args(argv)
 
 
@@ -255,8 +289,8 @@ def main(argv=None) -> int:
 
     # face_id -> det_score lookup for choosing cover faces.
     face_scores = dict(zip(face_ids, det_scores))
-    n_persons = apply_clusters(conn, clusters, face_scores)
-    print(f"Wrote {n_persons} persons to the database.")
+    n_persons = apply_clusters(conn, clusters, face_scores, reset=args.reset)
+    print(f"Added {n_persons} new persons.")
 
     print_report(conn)
     conn.close()

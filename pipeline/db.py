@@ -195,56 +195,52 @@ def insert_person(conn: sqlite3.Connection, *, created_at: str) -> int:
     shows "Unknown N". A person only gets a real name when a human types one
     in (Phase 4). cover_face_id is also NULL here; cluster.py sets it right
     after assigning faces, once it knows which face has the best det_score.
+
+    Like every helper in the clustering section, this does NOT commit. The
+    caller wraps the whole run in one transaction (`with conn:`), so a crash
+    halfway rolls everything back.
     """
-    cur = conn.execute("INSERT INTO persons (created_at) VALUES (?)", (created_at,))
-    conn.commit()
-    return cur.lastrowid
+    cursor = conn.execute("INSERT INTO persons (created_at) VALUES (?)", (created_at,))
+    return cursor.lastrowid
 
 
 def set_person_cover(conn: sqlite3.Connection, person_id: int, face_id: int) -> None:
     """Set which face thumbnail represents this person. Does ONE thing: update."""
     conn.execute("UPDATE persons SET cover_face_id = ? WHERE id = ?", (face_id, person_id))
-    conn.commit()
 
 
 # --- clustering helpers (Phase 2) --------------------------------------------
 
 def get_clusterable_faces(conn: sqlite3.Connection):
-    """Return the faces that clustering is ALLOWED to (re)assign.
+    """Return every face that takes part in clustering.
 
-    Three conditions, each tied to a rule from ARCHITECTURE.md:
-      is_valid = 1           -- skip faces a human flagged as "not a face"
-      locked   = 0           -- skip human-confirmed faces; corrections win
-      embedding IS NOT NULL  -- can't cluster a face with no fingerprint
+    Locked and already-assigned faces are included on purpose: they act as
+    anchors that pull new photos of the same person into that person. Only
+    faces flagged "not a face" (is_valid = 0) or without an embedding are left
+    out. Being included here does not mean a face can be moved.
     """
-    cur = conn.execute(
+    cursor = conn.execute(
         """
-        SELECT id, embedding, det_score FROM faces
-        WHERE is_valid = 1 AND locked = 0 AND embedding IS NOT NULL
+        SELECT id, embedding, det_score, person_id FROM faces
+        WHERE is_valid = 1 AND embedding IS NOT NULL
         """
     )
-    return cur.fetchall()
+    return cursor.fetchall()
 
 
 def clear_unlocked_assignments(conn: sqlite3.Connection) -> None:
-    """Un-assign every UNLOCKED face so clustering can start fresh.
+    """Un-assign every UNLOCKED face. Only used by `cluster.py --reset`.
 
-    Re-running cluster.py must not layer new clusters on top of old ones; it
-    wipes the previous automatic assignments and rebuilds them. The WHERE
-    locked = 0 clause is what makes human corrections survive a re-cluster —
-    locked faces keep their person_id no matter what.
+    This throws away automatic grouping AND merges. Locked faces keep their
+    person_id no matter what.
     """
     conn.execute("UPDATE faces SET person_id = NULL WHERE locked = 0")
-    conn.commit()
 
 
 def delete_orphan_persons(conn: sqlite3.Connection) -> None:
-    """Delete persons that no face points at anymore. Does ONE thing: clean up.
+    """Delete persons that no face points at anymore. Only used by --reset.
 
-    After clear_unlocked_assignments(), persons from the previous clustering
-    run may be left with zero faces. A person with no faces is meaningless in
-    the UI, so we remove them. A person kept alive by even one locked face
-    survives (the subquery finds them, so NOT IN keeps them).
+    A person kept alive by even one locked face survives, along with its name.
     """
     conn.execute(
         """
@@ -253,21 +249,14 @@ def delete_orphan_persons(conn: sqlite3.Connection) -> None:
                          WHERE person_id IS NOT NULL)
         """
     )
-    conn.commit()
 
 
 def assign_faces_to_person(conn: sqlite3.Connection, face_ids, person_id: int) -> None:
-    """Point every face in face_ids at person_id. Does ONE thing: assign.
-
-    executemany runs the same UPDATE once per face id — clearer and faster
-    than a Python loop of individual execute() + commit() calls, and the
-    single commit at the end makes the whole batch land together.
-    """
+    """Point every face in face_ids at person_id. Does ONE thing: assign."""
     conn.executemany(
         "UPDATE faces SET person_id = ? WHERE id = ?",
         [(person_id, face_id) for face_id in face_ids],
     )
-    conn.commit()
 
 
 def get_person_face_files(conn: sqlite3.Connection):
