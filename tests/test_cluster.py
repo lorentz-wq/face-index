@@ -263,3 +263,28 @@ def test_failure_midway_changes_nothing(conn, monkeypatch):
 
 def test_clustering_an_empty_database_is_a_no_op(conn):
     assert _cluster_db(conn) == 0
+
+
+def test_reset_undoes_merges_but_keeps_locked_faces(conn):
+    a, b = _add_pair(conn, 0), _add_pair(conn, 1)
+    locked = _add_face(conn, axis_embedding(5))
+    _cluster_db(conn)
+    keep, drop = _person_of(conn, a[0]), _person_of(conn, b[0])
+    db.assign_faces_to_person(conn, b, keep)
+    conn.execute("DELETE FROM persons WHERE id = ?", (drop,))
+    manual = db.insert_person(conn, created_at="2026-12-26T00:00:00")
+    conn.execute("UPDATE persons SET name = 'Viktor' WHERE id = ?", (manual,))
+    db.assign_faces_to_person(conn, [locked], manual)
+    conn.execute("UPDATE faces SET locked = 1 WHERE id = ?", (locked,))
+    conn.commit()
+
+    face_ids, det_scores, matrix = cluster.load_faces(conn)
+    labels = cluster.run_dbscan(cluster.normalize_embeddings(matrix), 0.5, 2)
+    clusters = cluster.group_faces_by_label(face_ids, labels)
+    cluster.apply_clusters(conn, clusters, dict(zip(face_ids, det_scores)), reset=True)
+
+    assert _person_of(conn, a[0]) != _person_of(conn, b[0])   # merge is gone
+    assert _person_of(conn, locked) == manual                 # lock held
+    name = conn.execute("SELECT name FROM persons WHERE id = ?", (manual,)).fetchone()
+    assert name["name"] == "Viktor"
+    assert db.count_persons(conn) == 3
