@@ -186,6 +186,97 @@ def insert_face(conn: sqlite3.Connection, *, photo_id: int, bbox: str,
     return cur.lastrowid
 
 
+# --- persons table helpers (Phase 2: clustering) -----------------------------
+
+def insert_person(conn: sqlite3.Connection, *, created_at: str) -> int:
+    """Insert one persons row and return its new id. Does ONE thing: insert.
+
+    name is left NULL on purpose — the schema comment says NULL means the UI
+    shows "Unknown N". A person only gets a real name when a human types one
+    in (Phase 4). cover_face_id is also NULL here; cluster.py sets it right
+    after assigning faces, once it knows which face has the best det_score.
+
+    Like every helper in the clustering section, this does NOT commit. The
+    caller wraps the whole run in one transaction (`with conn:`), so a crash
+    halfway rolls everything back.
+    """
+    cursor = conn.execute("INSERT INTO persons (created_at) VALUES (?)", (created_at,))
+    return cursor.lastrowid
+
+
+def set_person_cover(conn: sqlite3.Connection, person_id: int, face_id: int) -> None:
+    """Set which face thumbnail represents this person. Does ONE thing: update."""
+    conn.execute("UPDATE persons SET cover_face_id = ? WHERE id = ?", (face_id, person_id))
+
+
+# --- clustering helpers (Phase 2) --------------------------------------------
+
+def get_clusterable_faces(conn: sqlite3.Connection):
+    """Return every face that takes part in clustering.
+
+    Locked and already-assigned faces are included on purpose: they act as
+    anchors that pull new photos of the same person into that person. Only
+    faces flagged "not a face" (is_valid = 0) or without an embedding are left
+    out. Being included here does not mean a face can be moved.
+    """
+    cursor = conn.execute(
+        """
+        SELECT id, embedding, det_score, person_id FROM faces
+        WHERE is_valid = 1 AND embedding IS NOT NULL
+        """
+    )
+    return cursor.fetchall()
+
+
+def clear_unlocked_assignments(conn: sqlite3.Connection) -> None:
+    """Un-assign every UNLOCKED face. Only used by `cluster.py --reset`.
+
+    This throws away automatic grouping AND merges. Locked faces keep their
+    person_id no matter what.
+    """
+    conn.execute("UPDATE faces SET person_id = NULL WHERE locked = 0")
+
+
+def delete_orphan_persons(conn: sqlite3.Connection) -> None:
+    """Delete persons that no face points at anymore. Only used by --reset.
+
+    A person kept alive by even one locked face survives, along with its name.
+    """
+    conn.execute(
+        """
+        DELETE FROM persons
+        WHERE id NOT IN (SELECT DISTINCT person_id FROM faces
+                         WHERE person_id IS NOT NULL)
+        """
+    )
+
+
+def assign_faces_to_person(conn: sqlite3.Connection, face_ids, person_id: int) -> None:
+    """Point every face in face_ids at person_id. Does ONE thing: assign."""
+    conn.executemany(
+        "UPDATE faces SET person_id = ? WHERE id = ?",
+        [(person_id, face_id) for face_id in face_ids],
+    )
+
+
+def get_person_face_files(conn: sqlite3.Connection):
+    """Return (person_id, filename, det_score) for every assigned face.
+
+    cluster.py's report uses this to show which source photos landed in each
+    cluster — with the LFW sample set, filenames contain the person's real
+    name, so this is how we eyeball clustering quality for Checkpoint 3.
+    """
+    cur = conn.execute(
+        """
+        SELECT f.person_id, p.filename, f.det_score
+        FROM faces f JOIN photos p ON f.photo_id = p.id
+        WHERE f.person_id IS NOT NULL
+        ORDER BY f.person_id, p.filename
+        """
+    )
+    return cur.fetchall()
+
+
 # --- counts (handy for the Checkpoint 2 demo) --------------------------------
 
 def count_photos(conn: sqlite3.Connection) -> int:
@@ -196,3 +287,8 @@ def count_photos(conn: sqlite3.Connection) -> int:
 def count_faces(conn: sqlite3.Connection) -> int:
     """Return how many faces are recorded. Does ONE thing: count."""
     return conn.execute("SELECT COUNT(*) FROM faces").fetchone()[0]
+
+
+def count_persons(conn: sqlite3.Connection) -> int:
+    """Return how many persons exist. Does ONE thing: count."""
+    return conn.execute("SELECT COUNT(*) FROM persons").fetchone()[0]

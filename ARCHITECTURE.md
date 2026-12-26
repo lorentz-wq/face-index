@@ -140,11 +140,49 @@ Key field semantics that the rest of the design leans on:
    - too tight → one person split across many groups (false split).
    Tune against a small hand-labeled set of known people; document the chosen value
    and its trade-off here in Phase 2.
-4. **Re-clustering must respect `locked` faces.** Human corrections win — locked
-   faces keep their `person_id` no matter what the clusterer would do.
+4. **Re-clustering must respect human edits.** A face that already has a person
+   keeps it, so names, merges and corrections survive. Assigned faces (locked ones
+   included) still go into DBSCAN as anchors: a new face joins the person of the
+   most similar assigned face in its cluster. The whole run is one transaction.
+   The trade-off: a new `eps` doesn't regroup existing faces. Use `--reset` for
+   that, which discards merges and any names not backed by a locked face.
 
 Clustering accuracy is *expected* to be imperfect — that's exactly why the edit
 tools below exist. We tune, we don't chase perfection.
+
+### Checkpoint 3 findings: `eps` tuning (Phase 2)
+
+Tuned against the LFW sample set: 24 known people (5 photos each = 120 faces,
+ground truth given by the LFW filenames themselves) plus 31 independently
+generated synthetic faces and a handful of incidental background faces caught in
+the LFW photos (170 faces total from 151 photos).
+
+| `eps` | Clusters found | Faces left as noise | Result |
+|---|---|---|---|
+| 0.4 | 26 | 56 | **Too tight.** Cluster sizes include several 4s and 2s instead of a clean 5 per person — since every real person's true group size is 5, this means known people are fragmenting into smaller pieces (false splits). |
+| **0.5 (chosen default)** | **24** | **50** | **Clean.** All 24 known people land in exactly one 5-face cluster each, confirmed by name in the full report — zero false merges, zero false splits. |
+| 0.6 | 26 | 46 | **Starting to loosen.** No cluster exceeds 5 faces, so known people stay intact, but previously-unrelated "noise" faces begin pairing into spurious 2-face clusters — an early signal that pushing `eps` further would start merging different people together. |
+
+(0.4 and 0.6 were checked with `--dry-run`, which reports cluster sizes only, not
+names — the split/merge calls at those settings are inferred from sizes deviating
+from the known 5-per-person baseline established at 0.5, not from re-confirming
+names at each setting.)
+
+**Why the noise faces are noise, not a bug:** `min_samples=2` means a face needs
+at least one close match elsewhere in the set to form a cluster. The 31 synthetic
+faces are each generated independently, so none resembles another. The ~19 extra
+noise faces tied to LFW filenames are incidental second faces caught in the
+background of those photos — each appears only once in this dataset, so they
+correctly have no partner to cluster with. Spot-checked by opening the crop
+images directly (e.g. `lfw_Amelie_Mauresmo_0005.jpg` produced 1 correctly-matched
+face plus 3 distinct noise faces from the same frame).
+
+**Trade-off, in short:** tightening `eps` below 0.5 starts splitting real people
+apart; loosening it above 0.6 starts pulling unrelated faces together. 0.5 sits at
+the point where both failure modes are minimized on this dataset, so it's kept as
+the default. This sample set is small and LFW-sourced, so `eps` should be
+re-validated once run against a real photo library, which will have different
+lighting/angle/camera variance than these controlled portrait photos.
 
 ---
 
