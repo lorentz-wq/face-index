@@ -288,3 +288,52 @@ def test_reset_undoes_merges_but_keeps_locked_faces(conn):
     name = conn.execute("SELECT name FROM persons WHERE id = ?", (manual,)).fetchone()
     assert name["name"] == "Viktor"
     assert db.count_persons(conn) == 3
+
+
+# --- the steps inside apply_clusters, one at a time --------------------------
+
+def test_similarity_is_high_for_alike_faces_and_zero_for_unrelated():
+    def row(vec):
+        return {"embedding": db.embedding_to_bytes(vec)}
+
+    same = cluster._similarity(row(axis_embedding(0)), row(axis_embedding(0) * 3))
+    different = cluster._similarity(row(axis_embedding(0)), row(axis_embedding(1)))
+    assert same == pytest.approx(1.0)
+    assert different == pytest.approx(0.0)
+
+
+def test_create_person_assigns_faces_and_picks_sharpest_cover(conn):
+    faces = _add_pair(conn, 0)
+
+    cluster.create_person(conn, faces, {faces[0]: 0.5, faces[1]: 0.9})
+
+    person = conn.execute("SELECT * FROM persons").fetchone()
+    assert person["cover_face_id"] == faces[1]
+    assert {_person_of(conn, f) for f in faces} == {person["id"]}
+
+
+def test_join_existing_persons_picks_the_most_similar_face(conn):
+    grandma = _add_face(conn, axis_embedding(0))
+    viktor = _add_face(conn, axis_embedding(1))
+    new = _add_face(conn, axis_embedding(1, wobble=0.05))
+    cluster.create_person(conn, [grandma], {grandma: 0.9})
+    cluster.create_person(conn, [viktor], {viktor: 0.9})
+    rows = {row["id"]: row for row in db.get_clusterable_faces(conn)}
+
+    cluster.join_existing_persons(conn, [new], [grandma, viktor], rows)
+
+    assert _person_of(conn, new) == _person_of(conn, viktor)
+
+
+def test_reset_assignments_keeps_only_locked_faces_and_their_persons(conn):
+    loose, locked = _add_face(conn, axis_embedding(0)), _add_face(conn, axis_embedding(1))
+    cluster.create_person(conn, [loose], {loose: 0.9})
+    cluster.create_person(conn, [locked], {locked: 0.9})
+    kept = _person_of(conn, locked)
+    conn.execute("UPDATE faces SET locked = 1 WHERE id = ?", (locked,))
+
+    cluster.reset_assignments(conn)
+
+    assert _person_of(conn, loose) is None
+    assert _person_of(conn, locked) == kept
+    assert db.count_persons(conn) == 1
